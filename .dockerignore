@@ -1,0 +1,7 @@
+**
+!README.md
+!pyproject.toml
+!aegis/
+!aegis/*.py
+!aegis/static/
+!aegis/static/*

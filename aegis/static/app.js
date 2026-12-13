@@ -20,6 +20,7 @@ const statuses = {
   failed: "Failed",
   blocked: "Blocked",
   running: "Running",
+  queued: "Queued",
 };
 const origins = {
   executed: "Executed",
@@ -99,14 +100,20 @@ const json = (data) => esc(JSON.stringify(data, null, 2));
 const mark = (state) =>
   `<span class="tag ${state}"><i></i>${statuses[state]}</span>`;
 const number = (i) => String(i + 1).padStart(2, "0");
+const pendingRun = (r) => ["queued", "running"].includes(r.status);
+function jobInfo() {
+  if (!run.job) return "";
+  if (run.status === "queued")
+    return '<div class="job">Waiting for a worker · This trace will update automatically.</div>';
+  return `<div class="job"><span>Worker <strong>${esc(run.job.worker)}</strong></span><span>Attempt ${run.job.attempts}</span></div>`;
+}
 function candidates() {
   return runs.filter(
-    (r) =>
-      r.workflow === run.workflow && r.id !== run.id && r.status !== "running",
+    (r) => r.workflow === run.workflow && r.id !== run.id && !pendingRun(r),
   );
 }
 function compareButton() {
-  return run.status !== "running" && candidates().length
+  return !pendingRun(run) && candidates().length
     ? '<button id="compare">⇄ Compare</button>'
     : "";
 }
@@ -142,9 +149,9 @@ function drawCustom() {
   const s = steps[selected];
   $("#main").innerHTML =
     `<div class="row top"><div><div class="cluster"><h1>${esc(workflow)}</h1>${mark(status)}</div>
- <div class="sub">Python SDK · #${short(id)} ${parent ? `· from <button class="link" data-id="${parent}">#${short(parent)}</button>` : ""}</div></div>
+ <div class="sub">${run.job ? "Background job" : "Python SDK"} · #${short(id)} ${parent ? `· from <button class="link" data-id="${parent}">#${short(parent)}</button>` : ""}</div></div>
  <div class="tools">${compareButton()}<a href="/api/runs/${id}" download="trace-${short(id)}.json">${icon(6)} Trace JSON</a></div></div>
- ${summaryCard(run.summary, "Execution")}
+ ${jobInfo()}${summaryCard(run.summary, "Execution")}
  <div class="panes"><section class="card">
  <div class="row heading"><h2>Trace timeline</h2><span class="cap">${steps.length} steps</span></div>
  <div class="steps">${
@@ -169,7 +176,7 @@ function drawCustom() {
      : "Select a recorded step."
  }</div></section></div>
  <details><summary>Run configuration</summary><pre>${json(config)}</pre></details>
- <details><summary>Replay from Python</summary><p>Use your original recorder and workflow function. For an async workflow, replace <code>store.run</code> with <code>await store.arun</code>. Set checkpoint to the number of successful steps to reuse. Steps after it execute again, including model calls.</p><pre>previous = store.read("${id}")
+ <details ${pendingRun(run) ? "hidden" : ""}><summary>Replay from Python</summary><p>Use your original recorder and workflow function. For an async workflow, replace <code>store.run</code> with <code>await store.arun</code>. Set checkpoint to the number of successful steps to reuse. Steps after it execute again, including model calls.</p><pre>previous = store.read("${id}")
 store.run(previous["workflow"], agent, previous["config"],
           parent=previous["id"], checkpoint=${Math.max(0, Math.min(selected, steps.findIndex((e) => e.status !== "ok") < 0 ? steps.length : steps.findIndex((e) => e.status !== "ok")))})</pre></details>`;
 }
@@ -212,7 +219,7 @@ async function showComparison(baseline) {
 }
 function draw() {
   drawHistory();
-  if (run.ledger && run.status !== "running") drawSandbox();
+  if (run.ledger && !pendingRun(run)) drawSandbox();
   else drawCustom();
   if ($("#compare")) $("#compare").onclick = () => busy(() => showComparison());
 }
@@ -231,7 +238,7 @@ function drawSandbox() {
  <button id="fork">${icon(7)} Fork run</button>
  <button class="primary" id="resume">${icon(8)} ${status === "ok" ? "Replay run" : "Resume run"}</button>
  </div></div>
- <section class="card flow">
+ ${jobInfo()} <section class="card flow">
  <div class="row"><h2>Execution path</h2><span class="cap">${denied ? "Refund declined" : before + " / 6 complete"}</span></div>
  <div class="graph">${labels.map((label, i) => `<div class="stage ${steps[i]?.status === "ok" ? "passed" : "stop"}"><button aria-label="${names[i]}" class="node ${steps[i]?.status || "pending"} ${selected === i ? "selected" : ""}" data-step="${i}" ${!steps[i] ? "disabled" : ""}>${icon(i)}</button>${label}</div>`).join("")}</div></section>
  <div class="panes">
@@ -356,7 +363,7 @@ async function updateTrace() {
     }
     runs = history;
     drawHistory();
-    if (comparing || (run.status !== "running" && !run.ledger)) return;
+    if (comparing || (!pendingRun(run) && !run.ledger)) return;
     const previous = run;
     const fresh = await api("/" + run.id);
     if (run !== previous || loading || comparing || $("#modal").open) {

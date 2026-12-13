@@ -4,7 +4,7 @@ A refund settles. The network drops the response. Is it safe to try again?
 
 Aegis records each step, forks a run at a checkpoint and looks up ambiguous writes before continuing. The included sandbox lets you break the workflow and inspect the recovery without an API key or real payments.
 
-**Version 0.3** adds [async recovery](#recover-a-cancelled-async-action), [LangGraph node tracing](#trace-a-langgraph-branch) and [model cost estimates](#estimate-model-costs).
+**Version 0.4** adds [PostgreSQL storage and background workers](#run-the-postgresql-worker-demo). Try the two-worker Compose demo or keep using SQLite with no extra services.
 
 ![Aegis dashboard showing a failed database check after a settled refund](docs/dashboard.png)
 
@@ -22,6 +22,62 @@ aegis serve
 ```
 
 On Windows PowerShell activate with `.venv\Scripts\Activate.ps1`. Open [the debugger](http://127.0.0.1:8000) or [the API docs](http://127.0.0.1:8000/docs). The first launch seeds a failed run in `aegis.sqlite3`. Use `aegis --db another.sqlite3 serve --port 8080` for a separate workspace.
+
+## Run the PostgreSQL worker demo
+
+Use Docker Compose v2 from the repository root. Set `AEGIS_DB_PASSWORD` to a random hex value once. Save it in a local, untracked `.env` file so future restarts use the same password as the database volume. For a new checkout, these commands create the file only if it does not already exist.
+
+```bash
+test -f .env || (umask 077 && printf 'AEGIS_DB_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env)
+docker compose build api
+docker compose up -d --no-build --scale worker=2 --wait
+```
+
+Open [the dashboard](http://127.0.0.1:8000). Choose **Sandbox run → Payment receipt lost**, wait for **Blocked**, and click **Resume run**. Inspect **Issue refund** to see the reconciled receipt. The worker ID and attempt count appear above the trace. [Health status](http://127.0.0.1:8000/healthz) checks connectivity to the database. The API can accept jobs even when no worker is online.
+
+![A queued refund recovered by a PostgreSQL worker with a single settled payment](docs/recovery.png)
+
+```bash
+docker compose logs --tail 20 worker
+docker compose stop worker
+# Start another sandbox run in the dashboard. It should remain queued.
+docker compose start worker
+# Watch the pending run finish, then stop the stack when done.
+docker compose down
+```
+
+The named volume keeps the database. Only the API port is published, on loopback. Set `AEGIS_PORT` to change it. The dashboard is unauthenticated. Keep it private and use synthetic data. The local Compose setup uses a single database owner for simplicity.
+
+### Reproduce the reliability checks
+
+While the stack is running, use a Python environment with the project installed and run `python examples/queue_check.py`. This creates 16 new synthetic orders and verifies the worker attempt count, order updates and refund ledger. A local two-worker run completed all 16 with one attempt and one refund per order. Worker distribution can vary.
+
+[The PostgreSQL integration tests](tests/test_postgres.py) also start a child worker that exits immediately after the provider commits the payment. A replacement worker has to recover the original trace without invoking the provider's payment method again. Set `AEGIS_TEST_DB` to a dedicated disposable PostgreSQL URL with schema creation privileges and run `python -m pytest tests/test_postgres.py -q` with the dev and postgres extras. Each integration test creates and drops an isolated schema. The tests skip when the variable is absent.
+
+### Connect your own workers
+
+Install `python -m pip install -e ".[dev,postgres]"`. Set `AEGIS_DB` to a dedicated PostgreSQL connection URL in each process. Use a direct session or session-mode pool. Transaction pooling is incompatible with the worker locks and event listener. The CLI reads this variable by default. Pass the URL explicitly to the Python SDK.
+
+```python
+import os
+from aegis import Recorder, Worker
+
+store = Recorder(os.environ["AEGIS_DB"])
+
+def triage(trace, config):
+    trace.step("Classify", config, lambda data: "billing" if "invoice" in data["text"] else "support")
+
+job = store.enqueue("triage-v1", {"text": "Please send my invoice"})
+worker = Worker(store, {"triage-v1": triage})
+worker.run_once()
+print(store.read(job["id"]))
+```
+
+Move the worker into its own process and poll `run_once()` with a short idle sleep for continuous processing. It claims one eligible job or returns `None`. Each worker runs only registered synchronous functions. Use versioned names and keep inputs JSON-compatible. Direct SDK calls through `run` and `arun` still work with either storage backend. The bundled `aegis worker` command registers only the refund demo. Pair it with `aegis serve --queued` to run the demo outside Compose.
+
+- The queued API returns HTTP 202 and a run ID. Follow the same run with `GET /api/runs/{id}`. PostgreSQL notifications refresh the dashboard. In-process mode still returns HTTP 201.
+- PostgreSQL session advisory locks hold ownership across separate commits. When the session dies, another worker can claim the run, validate and reuse its completed prefix, and reconcile outstanding action intents. Application errors finish the run. After three interrupted attempts the next claim blocks the run for inspection.
+- Worker delivery is at least once. Code outside traced steps may execute again. A hung worker can hold its lock until the connection closes. Use bounded timeouts, stable provider keys and read-only receipt lookup. A missing receipt blocks the action. There is no automatic migration from a local SQLite file.
 
 ## A one-minute walkthrough
 
@@ -45,8 +101,8 @@ The first run routes a duplicate-charge ticket to general support. The fork reus
 
 ![Side-by-side comparison of two ticket routing policies](docs/compare.png)
 
-- Any sequential SDK workflow recorded to the same SQLite file appears automatically. To use a different file, match the path in `Recorder(path)` and `aegis --db PATH serve`. Keep the database on a local filesystem.
-- Server-sent events at `/api/live` notify the browser of database changes. The watcher checks every 250 ms. Fast steps may appear together. Click a history item to stay on that run or select a particular step to keep inspecting it as new events arrive.
+- Any sequential SDK workflow recorded to the same database appears automatically. To use a different file, match the path in `Recorder(path)` and `aegis --db PATH serve`. Keep the database on a local filesystem.
+- Server-sent events at `/api/live` notify the browser of database changes. SQLite checks every 250 ms. PostgreSQL uses LISTEN and NOTIFY. Fast steps may appear together. Click a history item to stay on that run or select a particular step to keep inspecting it as new events arrive.
 - Compare finished runs of the same workflow. The default baseline is the parent when available. Steps match by kind, name and occurrence number. Reordering repeated steps with identical names can make this ambiguous. Give distinct operations meaningful names.
 - **Changed outcomes only** shows added and removed steps, changed statuses, exceptions and outputs. Turn it off to inspect input, origin, key and position differences too. Raw comparisons are available at `/api/runs/{current_id}/compare/{baseline_id}`.
 - Step time sums recorded step durations, excluding time between steps. Model calls count successfully executed model steps. Tokens count reported total usage on those calls. Cached responses contribute zero. A dash indicates missing usage. These metrics are not a billing ledger.
@@ -76,7 +132,7 @@ async def main():
 asyncio.run(main())
 ```
 
-- Use `await store.arun(...)` for async workflows and `store.run(...)` for sync workflows. Both share the SQLite format, checkpoint validation and action keys. Each async step awaits async handlers directly and runs sync handlers in worker threads. The same applies to reconciliation callbacks.
+- Use `await store.arun(...)` for async workflows and `store.run(...)` for sync workflows. Both share the trace format, checkpoint validation and action keys. Each async step awaits async handlers directly and runs sync handlers in worker threads. The same applies to reconciliation callbacks.
 - Await steps in order on each trace. Run independent workflows concurrently with `asyncio.gather`. Overlapping steps on one async trace are rejected.
 - When a task is cancelled during a step, the SDK records the interruption and re-raises `asyncio.CancelledError`. Cancellation cannot reverse an external write. Preserve the same key and provide a read-only `reconcile` callback. If no receipt can be verified, the action remains blocked.
 - Threads cannot be forcibly stopped. Cancellation waits for a running sync callback or `await trace.chat(...)` stream to finish before closing the trace. Set timeouts on blocking integrations.
@@ -150,7 +206,7 @@ receipt = trace.step(
 )
 ```
 
-SQLite commits a unique action intent before invoking the handler. A repeat with matching inputs reuses its receipt. If the outcome is unknown, Aegis attempts reconciliation on the next run. A missing receipt or changed request blocks execution. Inspect [the implementation](aegis/engine.py) and [the sandbox](aegis/demo.py).
+The recorder commits a unique action intent before invoking the handler. A repeat with matching inputs reuses its receipt. If the outcome is unknown, Aegis attempts reconciliation on the next run. A missing receipt or changed request blocks execution. Inspect [the implementation](aegis/engine.py) and [the sandbox](aegis/demo.py).
 
 ## Verification
 
@@ -172,7 +228,7 @@ v0.3 keeps one connection open during each run and skips transient running event
 
 ## Scope and limits
 
-- Local, single-user prototype with SQLite and FastAPI. There is no authentication, encryption or automatic redaction. Keep it on loopback and use synthetic data. Inputs, outputs and exception text are stored in plaintext.
-- The sandbox provider has a separate table and commit in the same SQLite file. Its unique keys and the recorder's intent table give two layers of protection. Real providers need their own idempotency and reconciliation guarantees. Aegis cannot ensure exactly-once execution across arbitrary systems.
-- Exceptions are recorded. A hard process kill may leave a run marked running. Re-executing with the same business keys can reuse saved receipts, but an unresolved intent requires provider verification. Never clear intents just to force a retry.
+- Local, single-user prototype with FastAPI and either SQLite or PostgreSQL. There is no authentication, encryption or automatic redaction. Keep it on loopback and use synthetic data. Inputs, outputs and exception text are stored in plaintext.
+- The sandbox provider has a separate table and commit in the same database. Its unique keys and the recorder's intent table give two layers of protection. Real providers need their own idempotency and reconciliation guarantees. Aegis cannot ensure exactly-once execution across arbitrary systems.
+- Exceptions are recorded. A hard process kill may leave a direct SDK run marked running. Queued PostgreSQL jobs support worker takeover. Re-executing with the same business keys can reuse saved receipts, but an unresolved intent requires provider verification. Never clear intents just to force a retry.
 - The SDK targets sequential sync and async workflows. It does not snapshot the Python process or automatically detect unmarked writes. Use a distinct workflow name for each agent. The built-in sandbox uses `Refund agent`.

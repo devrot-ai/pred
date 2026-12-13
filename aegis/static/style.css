@@ -821,3 +821,18 @@ aside {
   color: var(--mint);
   overflow-wrap: anywhere;
 }
+.queued {
+  color: var(--gold);
+}
+.job {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin: 16px 0 0;
+  color: var(--dim);
+  font: 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+.job strong {
+  color: var(--blue);
+}

@@ -2,13 +2,13 @@
 
 import inspect
 import json
-import sqlite3
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from time import perf_counter_ns
 from uuid import uuid4
 
 from .chat import DEFAULT_URL, stream_text, validate_endpoint
+from .storage import connect, is_postgres
 
 
 def encode(value):
@@ -22,9 +22,11 @@ class Blocked(Exception):
 class Recorder:
     def __init__(self, path="aegis.sqlite3"):
         self.path = path
+        self.postgres = is_postgres(path)
         with self.db() as db:
+            if not self.postgres:
+                db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
-            PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, workflow TEXT, parent TEXT, checkpoint INTEGER,
                 config TEXT, started TEXT, status TEXT, error TEXT
@@ -36,13 +38,20 @@ class Recorder:
                 key TEXT PRIMARY KEY, request TEXT, receipt TEXT
             );
             """)
+            if self.postgres:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS jobs (
+                        run TEXT PRIMARY KEY REFERENCES runs(id),
+                        worker TEXT, attempts INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS pending_runs ON runs(started)
+                        WHERE status IN ('queued','running');
+                """)
 
     @contextmanager
     def db(self):
-        with closing(sqlite3.connect(self.path, timeout=10)) as db:
-            db.row_factory = sqlite3.Row
-            with db:
-                yield db
+        with closing(connect(self.path)) as db, db:
+            yield db
 
     def history(self, workflow=None):
         with self.db() as db:
@@ -50,24 +59,36 @@ class Recorder:
                 dict(row)
                 for row in db.execute(
                     """SELECT id, workflow, parent, checkpoint, started, status FROM runs
-                   WHERE ? IS NULL OR workflow=? ORDER BY rowid DESC""",
+                   WHERE CAST(? AS TEXT) IS NULL OR workflow=? ORDER BY started DESC,id DESC""",
                     (workflow, workflow),
                 )
             ]
 
     def read(self, run_id):
         with self.db() as db:
-            db.execute("BEGIN")
+            db.execute(
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                if self.postgres
+                else "BEGIN"
+            )
             row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(run_id)
             events = db.execute(
                 "SELECT payload FROM events WHERE run=? ORDER BY position", (run_id,)
             )
+            job = (
+                db.execute(
+                    "SELECT worker, attempts FROM jobs WHERE run=?", (run_id,)
+                ).fetchone()
+                if self.postgres
+                else None
+            )
             return {
                 **row,
+                **({"job": dict(job)} if job else {}),
                 "config": json.loads(row["config"]),
-                "steps": [json.loads(e[0]) for e in events],
+                "steps": [json.loads(e["payload"]) for e in events],
             }
 
     def run(self, name, workflow, config, *, parent=None, checkpoint=0):
@@ -75,6 +96,9 @@ class Recorder:
         if inspect.iscoroutinefunction(workflow):
             raise TypeError("Use await store.arun(...) for an async workflow")
         trace = self._start(name, config, parent, checkpoint)
+        return self._execute(trace, workflow)
+
+    def _execute(self, trace, workflow):
         try:
             result = workflow(trace, trace.config)
             if inspect.isawaitable(result):
@@ -94,11 +118,19 @@ class Recorder:
 
         return await run_async(self, name, workflow, config, parent, checkpoint)
 
-    def _start(self, name, config, parent, checkpoint):
+    def enqueue(self, name, config, *, parent=None, checkpoint=0):
+        """Queue a registered synchronous workflow. Only JSON data crosses processes."""
+        if not self.postgres:
+            raise ValueError("Background jobs require PostgreSQL")
+        return self._start(name, config, parent, checkpoint, queued=True)
+
+    def _start(self, name, config, parent, checkpoint, *, queued=False):
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Provide a workflow name")
         source = self.read(parent) if parent else None
-        if source and (source["workflow"] != name or source["status"] == "running"):
+        if source and (
+            source["workflow"] != name or source["status"] in ("running", "queued")
+        ):
             raise ValueError("Choose a finished run of the same workflow")
         steps = source["steps"] if source else []
         if not 0 <= checkpoint <= len(steps) or any(
@@ -108,7 +140,7 @@ class Recorder:
         run_id = uuid4().hex
         # One connection per trace keeps the WAL open between independent commits.
         # Async calls can move between executor threads but never overlap on a trace.
-        db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
+        db = connect(self.path)
         try:
             payload = encode(config)
             with db:
@@ -121,10 +153,15 @@ class Recorder:
                         checkpoint,
                         payload,
                         datetime.now(UTC).isoformat(),
-                        "running",
+                        "queued" if queued else "running",
                         None,
                     ),
                 )
+                if queued:
+                    db.execute("INSERT INTO jobs(run) VALUES(?)", (run_id,))
+            if queued:
+                db.close()
+                return self.read(run_id)
             return Trace(self, run_id, steps[:checkpoint], db, json.loads(payload))
         except BaseException:
             db.close()
@@ -134,7 +171,8 @@ class Recorder:
         # Commit intent before calling the provider. A second worker may only look up.
         with self.db() as db:
             inserted = db.execute(
-                "INSERT OR IGNORE INTO effects VALUES(?,?,NULL)", (key, request)
+                "INSERT INTO effects VALUES(?,?,NULL) ON CONFLICT(key) DO NOTHING",
+                (key, request),
             ).rowcount
             prior = db.execute("SELECT * FROM effects WHERE key=?", (key,)).fetchone()
         if prior["request"] != request:
@@ -153,7 +191,7 @@ class Recorder:
             )
             saved = db.execute(
                 "SELECT receipt FROM effects WHERE key=?", (key,)
-            ).fetchone()[0]
+            ).fetchone()["receipt"]
             if saved != encode(receipt):
                 raise Blocked("Conflicting receipts for the same action")
         return receipt
@@ -175,6 +213,7 @@ class Trace:
         self.run_id = run_id
         self.prefix = prefix
         self.position = 0
+        self.preserved = 0
 
     def _finish(self, exc=None):
         if exc is None and self.position < len(self.prefix):
@@ -191,6 +230,9 @@ class Trace:
             self._db.close()
 
     def _save(self, index, event):
+        # During worker recovery, retain completed events and their original timings.
+        if index < self.preserved:
+            return
         with self._db as db:
             db.execute(
                 """INSERT INTO events VALUES(?,?,?)

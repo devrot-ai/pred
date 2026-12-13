@@ -1,0 +1,38 @@
+x-app: &app
+  image: aegis-replay:0.4-local
+  environment:
+    AEGIS_DB: postgresql://aegis:${AEGIS_DB_PASSWORD:?Set AEGIS_DB_PASSWORD to a random hex string}@db:5432/aegis
+  depends_on:
+    db:
+      condition: service_healthy
+  restart: unless-stopped
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: aegis
+      POSTGRES_DB: aegis
+      POSTGRES_PASSWORD: ${AEGIS_DB_PASSWORD:?Set AEGIS_DB_PASSWORD}
+    volumes:
+      - traces:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U aegis -d aegis"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  api:
+    build: .
+    <<: *app
+    ports:
+      - "127.0.0.1:${AEGIS_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+  worker:
+    pull_policy: never
+    <<: *app
+    command: ["worker"]
+volumes:
+  traces:

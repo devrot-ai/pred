@@ -20,8 +20,8 @@ class Fork(BaseModel):
     window: int = Field(ge=1, le=365)
 
 
-def create_app(path="aegis.sqlite3", *, rates=None):
-    demo = Sandbox(path)
+def create_app(path="aegis.sqlite3", *, rates=None, queued=False):
+    demo = Sandbox(path, queued=queued)
     app = FastAPI(title="Aegis Replay")
 
     def check(rid, *, sandbox=False):
@@ -29,6 +29,15 @@ def create_app(path="aegis.sqlite3", *, rates=None):
             return demo.get(rid) if sandbox else demo.store.read(rid)
         except KeyError:
             raise HTTPException(404, "Unknown run") from None
+
+    @app.get("/healthz")
+    def health():
+        with demo.store.db() as db:
+            db.execute("SELECT 1")
+        return {
+            "storage": "postgresql" if demo.store.postgres else "sqlite",
+            "queued": queued,
+        }
 
     @app.get("/api/runs")
     def history():
@@ -49,7 +58,7 @@ def create_app(path="aegis.sqlite3", *, rates=None):
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
-    @app.post("/api/runs", status_code=201)
+    @app.post("/api/runs", status_code=202 if queued else 201)
     def start(scenario: Scenario):
         return demo.start(scenario.fault)
 
@@ -60,7 +69,7 @@ def create_app(path="aegis.sqlite3", *, rates=None):
             run = demo.inspect(rid)
         return {**run, "summary": summary(run, rates)}
 
-    @app.post("/api/runs/{rid}/fork", status_code=201)
+    @app.post("/api/runs/{rid}/fork", status_code=202 if queued else 201)
     def fork(rid: str, body: Fork):
         check(rid, sandbox=True)
         try:
@@ -71,7 +80,7 @@ def create_app(path="aegis.sqlite3", *, rates=None):
     @app.get("/api/runs/{rid}/test")
     def test(rid: str):
         run = check(rid, sandbox=True)
-        if run["status"] == "running":
+        if run["status"] in ("running", "queued"):
             raise HTTPException(409, "Select a completed scenario")
         return PlainTextResponse(
             demo.regression(rid),

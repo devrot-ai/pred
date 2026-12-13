@@ -4,6 +4,7 @@ import json
 from uuid import uuid4
 
 from .engine import Recorder, encode
+from .storage import is_postgres
 
 NAME = "Refund agent"
 FAULTS = ("database", "receipt", "none")
@@ -24,7 +25,10 @@ def is_sandbox(run):
 
 
 class Sandbox:
-    def __init__(self, path):
+    def __init__(self, path, *, queued=False):
+        if queued and not is_postgres(path):
+            raise ValueError("Background jobs require PostgreSQL")
+        self.queued = queued
         self.store = Recorder(path)
         with self.store.db() as db:
             db.executescript("""
@@ -41,13 +45,14 @@ class Sandbox:
             row = db.execute(
                 "SELECT receipt FROM provider WHERE key=?", (key,)
             ).fetchone()
-            return json.loads(row[0]) if row else None
+            return json.loads(row["receipt"]) if row else None
 
     def pay(self, data, key, lose_response):
         receipt = {**data, "refund_id": "rf_" + uuid4().hex[:10], "state": "settled"}
         with self.store.db() as db:
             db.execute(
-                "INSERT OR IGNORE INTO provider VALUES(?,?)", (key, encode(receipt))
+                "INSERT INTO provider VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+                (key, encode(receipt)),
             )
         if lose_response:
             raise TimeoutError("Provider response lost")
@@ -101,12 +106,32 @@ class Sandbox:
             return {"ready": True}
 
         t.step("Check database", {"target": "orders"}, check)
-        t.step("Update order", receipt, update, kind="action", key="update:" + order)
+
+        def lookup_update(key):
+            with self.store.db() as db:
+                row = db.execute(
+                    "SELECT receipt FROM orders WHERE id=?", (order,)
+                ).fetchone()
+                if row and row["receipt"] == receipt["refund_id"]:
+                    return {"order": order, "status": "refunded"}
+                return None
+
+        t.step(
+            "Update order",
+            receipt,
+            update,
+            kind="action",
+            key="update:" + order,
+            reconcile=lookup_update,
+        )
+
+    def _dispatch(self, config, **options):
+        if self.queued:
+            return self.store.enqueue(NAME, config, **options)
+        return self.store.run(NAME, self.workflow, config, **options)
 
     def start(self, fault="database", window=30):
-        return self.store.run(
-            NAME,
-            self.workflow,
+        return self._dispatch(
             {
                 "order": "ORD-" + uuid4().hex[:8].upper(),
                 "fault": fault,
@@ -126,9 +151,7 @@ class Sandbox:
             raise ValueError(
                 "Restart at or before Evaluate refund to change the policy"
             )
-        return self.store.run(
-            NAME,
-            self.workflow,
+        return self._dispatch(
             {**config, "fault": "none", "window": window},
             parent=rid,
             checkpoint=checkpoint,
@@ -139,8 +162,9 @@ class Sandbox:
         order = run["config"]["order"]
         with self.store.db() as db:
             count = db.execute(
-                "SELECT count(*) FROM provider WHERE key=?", ("refund:" + order,)
-            ).fetchone()[0]
+                "SELECT count(*) AS total FROM provider WHERE key=?",
+                ("refund:" + order,),
+            ).fetchone()["total"]
             updated = db.execute("SELECT 1 FROM orders WHERE id=?", (order,)).fetchone()
         return {
             **run,
