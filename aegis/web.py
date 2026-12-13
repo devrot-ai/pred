@@ -1,0 +1,66 @@
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .demo import NAME, Sandbox
+
+
+class Scenario(BaseModel):
+    fault: Literal["database", "receipt", "none"] = "database"
+
+
+class Fork(BaseModel):
+    checkpoint: int = Field(ge=0)
+    window: int = Field(ge=1, le=365)
+
+
+def create_app(path="aegis.sqlite3"):
+    demo = Sandbox(path)
+    app = FastAPI(title="Aegis Replay")
+
+    def check(rid):
+        try:
+            return demo.get(rid)
+        except KeyError:
+            raise HTTPException(404, "Unknown run") from None
+
+    @app.get("/api/runs")
+    def history():
+        return demo.store.history(NAME)
+
+    @app.post("/api/runs", status_code=201)
+    def start(scenario: Scenario):
+        return demo.start(scenario.fault)
+
+    @app.get("/api/runs/{rid}")
+    def inspect(rid: str):
+        check(rid)
+        return demo.inspect(rid)
+
+    @app.post("/api/runs/{rid}/fork", status_code=201)
+    def fork(rid: str, body: Fork):
+        check(rid)
+        try:
+            return demo.replay(rid, body.checkpoint, body.window)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/runs/{rid}/test")
+    def test(rid: str):
+        from fastapi.responses import PlainTextResponse
+
+        run = check(rid)
+        if run["status"] == "running":
+            raise HTTPException(409, "Select a completed scenario")
+        return PlainTextResponse(
+            demo.regression(rid),
+            headers={
+                "Content-Disposition": f'attachment; filename="test_refund_{run["id"][:8]}.py"'
+            },
+        )
+
+    app.mount("/", StaticFiles(directory=Path(__file__).with_name("static"), html=True))
+    return app

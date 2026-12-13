@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Aegis · Replay debugger</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg width="30" height="30" viewBox="0 0 32 32" fill="#61e7c2">
+          <path
+            d="M1 28 15 3h5L6 28zm9 0 12-21 3 5-9 16zm10 0 7-12 5 12z"
+          /></svg
+        >Aegis
+      </div>
+      <div class="crumb">
+        Workspace <span>/</span> <strong>Replay debugger</strong>
+      </div>
+      <div class="local"><i></i> Local sandbox</div>
+      <a href="/docs" target="_blank">API docs</a>
+    </header>
+    <div id="alert" hidden role="alert"></div>
+    <div class="layout">
+      <aside>
+        <div class="aside-title">Run history <span id="count"></span></div>
+        <button class="primary full" id="new">＋ New run</button>
+        <div id="history"></div>
+      </aside>
+      <main id="main" aria-live="polite"></main>
+    </div>
+    <dialog id="modal"><form id="form"></form></dialog>
+  </body>
+</html>
