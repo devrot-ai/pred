@@ -17,13 +17,15 @@
         >Aegis
       </div>
       <div class="crumb">
-        Workspace <span>/</span> <strong>Replay debugger</strong>
+        <b id="workspace">Workspace</b> <span>/</span>
+        <strong>Replay debugger</strong>
       </div>
       <div class="local"><i></i> <span id="stream">Connecting</span></div>
       <a href="/docs" target="_blank">API docs</a>
+      <button id="lock" hidden>Lock</button>
     </header>
     <div id="alert" hidden role="alert"></div>
-    <div class="layout">
+    <div class="layout" hidden>
       <aside>
         <div class="aside-title">Run history <span id="count"></span></div>
         <button class="primary full" id="new">＋ Sandbox run</button>
@@ -35,5 +37,42 @@
       <main id="main" aria-live="polite"></main>
     </div>
     <dialog id="modal"><form id="form"></form></dialog>
+    <dialog id="entry">
+      <form id="unlock">
+        <div class="cap">Aegis / Replay debugger</div>
+        <h2>Open workspace</h2>
+        <p>
+          Use a viewer or editor key. Lock the workspace or refresh this tab to
+          clear it.
+        </p>
+        <label for="access-key">Access key</label>
+        <input
+          id="access-key"
+          type="password"
+          required
+          autocomplete="off"
+          autofocus
+        />
+        <p id="login-error" class="failed" role="alert"></p>
+        <button class="primary full">Continue</button>
+      </form>
+    </dialog>
+    <dialog id="tree" aria-labelledby="tree-heading">
+      <div class="row heading">
+        <div>
+          <h2 id="tree-heading">Run branches</h2>
+          <div class="sub" id="tree-count"></div>
+        </div>
+        <button id="tree-close">Close</button>
+      </div>
+      <div class="tree-body">
+        <div id="map"></div>
+        <section id="node-info" aria-live="polite"></section>
+      </div>
+      <p class="tree-note">
+        Select a run to inspect it. The highlighted path leads to your current
+        trace.
+      </p>
+    </dialog>
   </body>
 </html>

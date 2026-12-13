@@ -46,7 +46,7 @@ let run,
   selected,
   loading = false;
 async function api(route = "", data) {
-  const response = await fetch(
+  const response = await request(
     "/api/runs" + route,
     data
       ? {
@@ -78,6 +78,11 @@ async function load(id) {
   comparing = false;
   pinned = false;
   runs = await api();
+  if (!runs.length && viewer) {
+    $("#main").innerHTML =
+      "<h1>No recorded runs</h1><p>Waiting for an editor or SDK workflow to create a trace.</p>";
+    return;
+  }
   if (!runs.length) {
     $("#main").innerHTML =
       '<h1>Refund agent</h1><p>Start a sandbox run to inspect a refund workflow.</p><br><button class="primary" id="start">Run failure demo</button>';
@@ -150,7 +155,7 @@ function drawCustom() {
   $("#main").innerHTML =
     `<div class="row top"><div><div class="cluster"><h1>${esc(workflow)}</h1>${mark(status)}</div>
  <div class="sub">${run.job ? "Background job" : "Python SDK"} · #${short(id)} ${parent ? `· from <button class="link" data-id="${parent}">#${short(parent)}</button>` : ""}</div></div>
- <div class="tools">${compareButton()}<a href="/api/runs/${id}" download="trace-${short(id)}.json">${icon(6)} Trace JSON</a></div></div>
+ <div class="tools"><button id="branches">${icon(7)} Branches</button>${compareButton()}<a href="/api/runs/${id}" download="trace-${short(id)}.json">${icon(6)} Trace JSON</a></div></div>
  ${jobInfo()}${summaryCard(run.summary, "Execution")}
  <div class="panes"><section class="card">
  <div class="row heading"><h2>Trace timeline</h2><span class="cap">${steps.length} steps</span></div>
@@ -221,6 +226,11 @@ function draw() {
   drawHistory();
   if (run.ledger && !pendingRun(run)) drawSandbox();
   else drawCustom();
+  $("#branches").onclick = branches;
+  if (viewer) {
+    $("#resume")?.remove();
+    $("#fork")?.remove();
+  }
   if ($("#compare")) $("#compare").onclick = () => busy(() => showComparison());
 }
 
@@ -234,7 +244,7 @@ function drawSandbox() {
  <div class="row top"><div><div class="cluster"><h1>Refund agent</h1><span class="tag ${status}"><i></i>${statuses[status]}</span></div>
  <div class="sub">#${short(id)} · ${esc(config.order)} ${parent ? `· from <button class="link" data-id="${parent}">#${short(parent)}</button>` : ""}</div></div>
  <div class="tools">
- ${compareButton()}<a href="/api/runs/${id}/test" download>${icon(6)} Export test</a>
+ <button id="branches">${icon(7)} Branches</button>${compareButton()}<a href="/api/runs/${id}/test" download>${icon(6)} Export test</a>
  <button id="fork">${icon(7)} Fork run</button>
  <button class="primary" id="resume">${icon(8)} ${status === "ok" ? "Replay run" : "Resume run"}</button>
  </div></div>
@@ -345,14 +355,14 @@ async function refresh() {
   }
 }
 async function updateTrace() {
-  if (loading || $("#modal").open) {
+  if (loading || $("#modal").open || $("#tree").open) {
     pending = true;
     return;
   }
   pending = false;
   try {
     const history = await api();
-    if (loading || $("#modal").open) {
+    if (loading || $("#modal").open || $("#tree").open) {
       pending = true;
       return;
     }
@@ -366,7 +376,13 @@ async function updateTrace() {
     if (comparing || (!pendingRun(run) && !run.ledger)) return;
     const previous = run;
     const fresh = await api("/" + run.id);
-    if (run !== previous || loading || comparing || $("#modal").open) {
+    if (
+      run !== previous ||
+      loading ||
+      comparing ||
+      $("#modal").open ||
+      $("#tree").open
+    ) {
       pending = true;
       return;
     }
@@ -379,7 +395,13 @@ async function updateTrace() {
   }
 }
 function flush() {
-  if (pending && !refreshing && !loading && !$("#modal").open) refresh();
+  if (
+    pending &&
+    !refreshing &&
+    !loading &&
+    !($("#modal").open || $("#tree").open)
+  )
+    refresh();
 }
 $("#modal").addEventListener("close", flush);
 $("#follow").onchange = (e) => {
@@ -389,12 +411,237 @@ $("#follow").onchange = (e) => {
     busy(() => load());
   }
 };
-const stream = new EventSource("/api/live");
-stream.onmessage = () => {
-  $("#stream").textContent = "Live";
-  refresh();
+// Place leaf runs in separate lanes and center each parent above its descendants.
+function family(current) {
+  const byId = new Map(
+    runs.map((item) => [item.id, { ...item, children: [] }]),
+  );
+  for (const node of byId.values())
+    byId.get(node.parent)?.children.unshift(node);
+  let root = byId.get(current);
+  while (byId.has(root.parent)) root = byId.get(root.parent);
+  const layout = [root];
+  root.level = 0;
+  for (const node of layout) {
+    for (const child of node.children) {
+      child.level = node.level + 1;
+      layout.push(child);
+    }
+  }
+  let lane = 0;
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (node.children.length) stack.push(...node.children.slice().reverse());
+    else node.lane = lane++;
+  }
+  for (let i = layout.length - 1; i >= 0; i--) {
+    const n = layout[i];
+    if (n.children.length)
+      n.lane = (n.children[0].lane + n.children.at(-1).lane) / 2;
+    n.x = 22 + n.level * 235;
+    n.y = 22 + n.lane * 113;
+  }
+  return {
+    layout,
+    byId,
+    width: Math.max(...layout.map((n) => n.x)) + 202,
+    height: lane * 113 + 18,
+  };
+}
+function branches() {
+  const modal = $("#tree");
+  const { layout, byId, width, height } = family(run.id);
+  const path = new Set();
+  for (let n = byId.get(run.id); n; n = byId.get(n.parent)) path.add(n.id);
+  $("#tree-count").textContent =
+    run.workflow +
+    " · " +
+    layout.length +
+    (layout.length === 1 ? " run" : " runs");
+  const map = $("#map");
+  map.innerHTML = `<div class="canvas" style="width:${width}px;height:${height}px"><svg aria-hidden="true" width="${width}" height="${height}">${layout
+    .slice(1)
+    .map((n) => {
+      const parent = byId.get(n.parent),
+        x = parent.x + 180,
+        y = parent.y + 42;
+      return `<path class="${path.has(n.id) ? "ancestry" : ""}" d="M${x},${y} C${x + 32},${y} ${n.x - 32},${n.y + 42} ${n.x},${n.y + 42}"/>`;
+    })
+    .join("")}</svg>
+ ${layout
+   .map(
+     (
+       n,
+     ) => `<button class="branch-node" style="top:${n.y}px;left:${n.x}px" data-node="${n.id}" aria-pressed="false">
+ <span class="row"><span class="code">#${short(n.id)}</span><span class="cap">${n.id === run.id ? "Current" : n.parent ? "Fork" : "Root"}</span></span>
+ <span class="row"><span class="${n.status}"><i></i> ${statuses[n.status]}</span><span class="num">${n.parent ? n.checkpoint + " reused" : "Original"}</span></span></button>`,
+   )
+   .join("")}</div>`;
+  const details = $("#node-info");
+  let picked;
+  async function pick(id) {
+    picked = id;
+    for (const button of map.querySelectorAll("button"))
+      button.setAttribute("aria-pressed", String(button.dataset.node === id));
+    details.textContent = "Loading trace…";
+    try {
+      const selectedRun = await api("/" + id);
+      if (id !== picked || !modal.open) return;
+      const { steps, status, parent, checkpoint, config } = selectedRun;
+      const decision = selectedRun.ledger && steps[2]?.output?.approved;
+      const isCurrent = id === run.id;
+      const comparable =
+        !isCurrent && !pendingRun(run) && !pendingRun(selectedRun);
+      details.innerHTML = `<div class="row"><h2>#${short(id)}</h2>${mark(status)}</div>
+     <div class="sub">${esc(new Date(selectedRun.started).toLocaleString())}</div>
+     <div class="branch-meta"><div><span class="cap">Parent</span>${parent ? `<button id="parent-node" class="link">#${short(parent)}</button>` : "Original run"}</div>
+     <div><span class="cap">Checkpoint</span>${checkpoint ? checkpoint + " steps reused" : "Run from start"}</div>
+     <div><span class="cap">Events</span>${steps.length}</div>
+     ${selectedRun.ledger ? `<div><span class="cap">Refund window</span>${esc(config.window)} days</div>` : ""}</div>
+     ${typeof decision === "boolean" ? `<p>Policy decision · <strong>${decision ? "Approved" : "Declined"}</strong></p>` : ""}
+     ${selectedRun.error ? `<div class="error">${esc(selectedRun.error)}</div>` : ""}
+     <div class="branch-actions"><button class="primary full" id="view-node">${isCurrent ? "Back to trace" : "Open trace"}</button>
+     ${comparable ? `<button class="full" id="diff-node">Compare with #${short(run.id)}</button>` : ""}</div>`;
+      $("#view-node").onclick = () => {
+        modal.close();
+        if (!isCurrent) busy(() => load(id));
+      };
+      if ($("#diff-node"))
+        $("#diff-node").onclick = () => {
+          modal.close();
+          busy(() => showComparison(id));
+        };
+      if ($("#parent-node"))
+        $("#parent-node").onclick = () => focusNode(parent);
+    } catch {
+      if (picked === id) details.textContent = "Could not load trace.";
+    }
+  }
+  function focusNode(id) {
+    const node = byId.get(id);
+    map.scrollTo({
+      top: node.y + 42 - map.clientHeight / 2,
+      left: node.x + 90 - map.clientWidth / 2,
+    });
+    pick(id);
+  }
+  map.onclick = (e) => {
+    const target = e.target.closest("[data-node]");
+    if (target) pick(target.dataset.node);
+  };
+  follow = false;
+  drawHistory();
+  modal.showModal();
+  focusNode(run.id);
+}
+$("#tree-close").onclick = () => $("#tree").close();
+$("#tree").addEventListener("close", flush);
+
+// A protected tab keeps its key in memory. No key is placed in a URL or storage.
+let accessKey = "",
+  viewer = false;
+async function request(path, options = {}) {
+  const headers = new Headers(options.headers);
+  if (accessKey) headers.set("Authorization", "Bearer " + accessKey);
+  const response = await fetch(path, {
+    ...options,
+    headers,
+    cache: "no-store",
+    redirect: "error",
+  });
+  if (response.status === 401 && !$("#entry").open) location.reload();
+  return response;
+}
+async function connectWorkspace(key) {
+  const headers = key ? { Authorization: "Bearer " + key } : {};
+  const response = await fetch("/api/session", {
+    headers,
+    cache: "no-store",
+    redirect: "error",
+  });
+  if (response.status === 401) {
+    $("#stream").textContent = "Locked";
+    if (!$("#entry").open) $("#entry").showModal();
+    $("#login-error").textContent = key
+      ? "That access key was not recognized."
+      : "";
+    $("#access-key").focus();
+    return;
+  }
+  if (!response.ok) throw Error("Could not open workspace");
+  const session = await response.json();
+  accessKey = key;
+  viewer = session.role === "viewer";
+  $("#entry").close();
+  $("#workspace").textContent = session.name;
+  $("#lock").hidden = !session.protected;
+  $("#lock").textContent = viewer ? "Viewer · Lock" : "Editor · Lock";
+  $("#new").hidden = viewer;
+  $(".layout").hidden = false;
+  await busy(() => load());
+  listen();
+}
+$("#entry").oncancel = (e) => e.preventDefault();
+$("#unlock").onsubmit = async (e) => {
+  e.preventDefault();
+  const key = $("#access-key").value.trim();
+  $("#access-key").value = "";
+  $("#unlock button").disabled = true;
+  try {
+    await connectWorkspace(key);
+  } catch {
+    $("#login-error").textContent = "Could not connect. Try again.";
+  } finally {
+    $("#unlock button").disabled = false;
+  }
 };
-stream.onerror = () => {
-  $("#stream").textContent = "Reconnecting";
-};
-busy(() => load());
+$("#lock").onclick = () => location.reload();
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted && accessKey) location.reload();
+});
+
+async function listen() {
+  for (;;) {
+    try {
+      const response = await request("/api/live");
+      if (!response.ok) throw Error("Stream unavailable");
+      $("#stream").textContent = "Live";
+      const reader = response.body
+        .pipeThrough(new TextDecoderStream())
+        .getReader();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop();
+        if (frames.some((frame) => frame.includes("data: refresh"))) refresh();
+      }
+    } catch {
+      /* reconnect after a service restart */
+    }
+    $("#stream").textContent = "Reconnecting";
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+}
+document.addEventListener("click", (e) => {
+  const link = e.target.closest("a[download]");
+  if (!link || !accessKey) return;
+  e.preventDefault();
+  busy(async () => {
+    const response = await request(link.pathname);
+    if (!response.ok) throw Error("Export unavailable");
+    const url = URL.createObjectURL(await response.blob());
+    const save = document.createElement("a");
+    save.href = url;
+    save.download = link.download || "test_refund_" + short(run.id) + ".py";
+    save.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  });
+});
+connectWorkspace("").catch((e) => {
+  $("#alert").hidden = false;
+  $("#alert").textContent = e.message;
+});

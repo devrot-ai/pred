@@ -4,7 +4,7 @@ A refund settles. The network drops the response. Is it safe to try again?
 
 Aegis records each step, forks a run at a checkpoint and looks up ambiguous writes before continuing. The included sandbox lets you break the workflow and inspect the recovery without an API key or real payments.
 
-**Version 0.4** adds [PostgreSQL storage and background workers](#run-the-postgresql-worker-demo). Try the two-worker Compose demo or keep using SQLite with no extra services.
+**Version 0.5** adds [interactive branches](#explore-a-run-family), [authenticated workspaces](#protect-the-dashboard) and [OpenTelemetry export](#export-opentelemetry-spans).
 
 ![Aegis dashboard showing a failed database check after a settled refund](docs/dashboard.png)
 
@@ -22,6 +22,64 @@ aegis serve
 ```
 
 On Windows PowerShell activate with `.venv\Scripts\Activate.ps1`. Open [the debugger](http://127.0.0.1:8000) or [the API docs](http://127.0.0.1:8000/docs). The first launch seeds a failed run in `aegis.sqlite3`. Use `aegis --db another.sqlite3 serve --port 8080` for a separate workspace.
+
+## Explore a run family
+
+With the dashboard open, run `python examples/branches.py` in a second terminal in the project directory. Click **Branches** on the latest trace. The [example](examples/branches.py) creates a synthetic refund with a lost receipt, a successful recovery and three policy forks.
+
+![Five related executions with the recovery selected and the current branch highlighted](docs/branches.png)
+
+Select any node to see the parent, checkpoint, step count and errors. Click **Compare with** to use the selected node as the baseline against your current trace. Click **Open trace** to switch runs. The map shows one root and its descendants, including sibling forks. Opening it pauses **Follow latest**.
+
+## Protect the dashboard
+
+Without an access key or workspace directory the server keeps the original open local mode. Keep the service on loopback. Do not expose it to the public internet. Use synthetic data and protect files and database credentials separately.
+
+### Create isolated SQLite workspaces
+
+```bash
+aegis init-workspaces .aegis-workspaces alpha beta
+aegis serve --workspaces .aegis-workspaces
+```
+
+The first command creates a new directory and prints a viewer key and an editor key for each workspace once. Store them privately. Only SHA-256 digests are written to `access.json`. Each workspace has a separate database file for runs, action receipts and sandbox state. Write SDK traces with `Recorder(".aegis-workspaces/alpha.sqlite3")` or run `python examples/branches.py --db .aegis-workspaces/alpha.sqlite3`.
+
+- Viewers can read **all** traces, live updates, comparisons and downloads in their workspace, including raw inputs and outputs. Editors can also start and fork sandbox runs.
+- Paste the key into the browser prompt. The tab holds it in memory. **Lock** or reload to clear it. API clients send `Authorization: Bearer <key>` on every request, including the event stream. The static dashboard, API schema and health endpoint are public.
+- To revoke a key, stop the server, run `aegis rotate-key .aegis-workspaces alpha viewer`, save the replacement and restart. Running servers read credentials at startup.
+- These shared role keys protect HTTP access only. Processes with filesystem or database access can bypass them. Workspace directory mode uses SQLite only and cannot be combined with queued processing or a single shared key.
+
+### Protect one existing database
+
+For SQLite or PostgreSQL, set `AEGIS_ACCESS_KEY` to a random URL-safe key of 32–128 characters before starting `aegis serve`. Generate one with `openssl rand -hex 32`. This grants editor access to the selected database. The queue check script also reads this environment variable.
+
+For Compose, set both `AEGIS_DB_PASSWORD` and `AEGIS_ACCESS_KEY` in a private environment or untracked `.env` file. Use the authenticated override on every start.
+
+```bash
+docker compose -f compose.yaml -f compose.auth.yaml build api
+docker compose -f compose.yaml -f compose.auth.yaml up -d --no-build --scale worker=2 --wait
+```
+
+## Export OpenTelemetry spans
+
+Install `python -m pip install -e ".[otel]"`. Print a trace locally using a completed run's full ID, which is available from the run history API.
+
+```bash
+aegis --db aegis.sqlite3 spans YOUR_RUN_ID
+```
+
+To use a configured tracer in Python, call `aegis.telemetry.export_run(store.read(run_id), tracer)`. Each explicit call creates a fresh root span and one child span per recorded step. The root covers run creation through the last recorded step. Older records without start timestamps use consecutive estimated step times.
+
+Aegis exports IDs, timings, checkpoint, status, step index, kind and origin. It excludes workflow and step names, prompts, configuration, action keys, outputs and exception messages. Your tracer may add resource metadata. The CLI uses a console exporter. No collector is configured by default.
+
+## Build the Python wheel
+
+```bash
+python -m pip wheel --no-deps . -w dist
+python -m pip install dist/aegis_replay-0.5.0-py3-none-any.whl
+```
+
+The wheel includes the dashboard. CI installs it, runs [a browser smoke test](tests/browser_smoke.py) in Chrome and attaches the tested wheel to the workflow run. To run the smoke test locally, install Playwright and Chrome or Chromium, then run `python tests/browser_smoke.py` from the checkout.
 
 ## Run the PostgreSQL worker demo
 
@@ -46,7 +104,7 @@ docker compose start worker
 docker compose down
 ```
 
-The named volume keeps the database. Only the API port is published, on loopback. Set `AEGIS_PORT` to change it. The dashboard is unauthenticated. Keep it private and use synthetic data. The local Compose setup uses a single database owner for simplicity.
+The named volume keeps the database. Only the API port is published, on loopback. Set `AEGIS_PORT` to change it. The base Compose file uses open local mode. Use the [authenticated override](#protect-one-existing-database) to require a key. Keep it private and use synthetic data. The local Compose setup uses a single database owner for simplicity.
 
 ### Reproduce the reliability checks
 
@@ -228,7 +286,7 @@ v0.3 keeps one connection open during each run and skips transient running event
 
 ## Scope and limits
 
-- Local, single-user prototype with FastAPI and either SQLite or PostgreSQL. There is no authentication, encryption or automatic redaction. Keep it on loopback and use synthetic data. Inputs, outputs and exception text are stored in plaintext.
+- Local prototype with FastAPI and either SQLite or PostgreSQL. Key-based access is optional. There is no built-in TLS, at-rest encryption or automatic trace redaction. Keep it on loopback and use synthetic data. Inputs, outputs and exception text are stored in plaintext.
 - The sandbox provider has a separate table and commit in the same database. Its unique keys and the recorder's intent table give two layers of protection. Real providers need their own idempotency and reconciliation guarantees. Aegis cannot ensure exactly-once execution across arbitrary systems.
 - Exceptions are recorded. A hard process kill may leave a direct SDK run marked running. Queued PostgreSQL jobs support worker takeover. Re-executing with the same business keys can reuse saved receipts, but an unresolved intent requires provider verification. Never clear intents just to force a retry.
 - The SDK targets sequential sync and async workflows. It does not snapshot the Python process or automatically detect unmarked writes. Use a distinct workflow name for each agent. The built-in sandbox uses `Refund agent`.

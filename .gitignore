@@ -11,3 +11,6 @@ __pycache__/
 build/
 dist/
 .DS_Store
+
+.aegis-workspaces/
+access.json

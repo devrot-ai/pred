@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install ".[dev,graph]"
+      - run: python -m pip install ".[dev,graph,otel]"
       - run: python -m ruff check .
       - run: python -m pytest -q
       - run: aegis demo --fault receipt
@@ -40,3 +40,17 @@ jobs:
       - run: python -m pip install ".[dev,postgres]"
       - run: python -m pytest -q tests/test_postgres.py
       - run: AEGIS_DB_PASSWORD=ci-only docker compose config -q
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip wheel --no-deps . -w dist
+      - run: python -m pip install dist/*.whl playwright
+      - run: python tests/browser_smoke.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: aegis-replay-wheel
+          path: dist/*.whl

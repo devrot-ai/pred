@@ -1,6 +1,7 @@
 """Exercise a running local Compose stack with synthetic orders."""
 
 import argparse
+import os
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -9,8 +10,13 @@ import httpx
 
 
 def check(port, count):
+    key = os.getenv("AEGIS_ACCESS_KEY")
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
     with httpx.Client(
-        base_url=f"http://127.0.0.1:{port}", timeout=15, trust_env=False
+        base_url=f"http://127.0.0.1:{port}",
+        timeout=15,
+        trust_env=False,
+        headers=headers,
     ) as client:
         health = client.get("/healthz").raise_for_status().json()
         if not health["queued"]:

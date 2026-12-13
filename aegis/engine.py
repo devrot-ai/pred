@@ -4,7 +4,7 @@ import inspect
 import json
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
-from time import perf_counter_ns
+from time import perf_counter_ns, time_ns
 from uuid import uuid4
 
 from .chat import DEFAULT_URL, stream_text, validate_endpoint
@@ -304,6 +304,7 @@ class Step:
         self.request = request
         self.key = event["key"]
         self.started = perf_counter_ns()
+        self.start_unix_ns = str(time_ns())
         self.reserved = False
         self.saved = False
 
@@ -321,7 +322,15 @@ class Step:
 
     def save(self, **details):
         elapsed = round((perf_counter_ns() - self.started) / 1_000_000, 3)
-        self.trace._save(self.index, {**self.event, **details, "ms": elapsed})
+        self.trace._save(
+            self.index,
+            {
+                **self.event,
+                **details,
+                "ms": elapsed,
+                "start_unix_ns": self.start_unix_ns,
+            },
+        )
         self.saved = True
 
     def complete(self, origin, result):

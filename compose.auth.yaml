@@ -1,0 +1,4 @@
+services:
+  api:
+    environment:
+      AEGIS_ACCESS_KEY: ${AEGIS_ACCESS_KEY:?Set AEGIS_ACCESS_KEY to a random 64-character hex string}

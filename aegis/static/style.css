@@ -836,3 +836,138 @@ aside {
 .job strong {
   color: var(--blue);
 }
+[hidden] {
+  display: none !important;
+}
+#unlock h2 {
+  margin: 18px 0 8px;
+  font-size: 23px;
+}
+#unlock button {
+  margin-top: 20px;
+}
+#tree {
+  width: min(1090px, 95vw);
+  max-width: 95vw;
+  padding: 0;
+  max-height: 92vh;
+}
+#tree-heading {
+  font-size: 19px;
+}
+#tree-count {
+  overflow-wrap: anywhere;
+}
+.tree-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 315px;
+  min-height: 360px;
+}
+#map {
+  max-height: 62vh;
+  overflow: auto;
+  background:
+    radial-gradient(#26313b 1px, transparent 1px) 0 0/16px 16px,
+    #0b1017;
+}
+.canvas {
+  position: relative;
+  min-width: 100%;
+}
+.canvas svg {
+  position: absolute;
+  inset: 0;
+  fill: none;
+  stroke: #415164;
+  stroke-width: 2;
+}
+.canvas path.ancestry {
+  stroke: var(--mint);
+}
+.branch-node {
+  position: absolute;
+  display: grid;
+  align-content: center;
+  gap: 13px;
+  justify-content: stretch;
+  width: 180px;
+  height: 84px;
+  padding: 12px;
+  background: #151c26;
+  border-radius: 10px;
+}
+.branch-node .cap {
+  font-size: 10px;
+}
+.branch-node .row {
+  font-size: 12px;
+}
+.branch-node[aria-pressed="true"] {
+  border-color: var(--mint);
+  background: #122924;
+  box-shadow: 0 0 0 3px #61e7c21a;
+}
+#node-info {
+  min-width: 0;
+  padding: 22px;
+  border-left: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.branch-meta {
+  margin-top: 20px;
+}
+.branch-meta > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.branch-actions {
+  display: grid;
+  gap: 9px;
+  margin-top: 20px;
+}
+.tree-note {
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  margin: 0;
+}
+#workspace {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .tree-body {
+    display: block;
+  }
+  #map {
+    height: 30vh;
+  }
+  #node-info {
+    border-left: none;
+    border-top: 1px solid var(--line);
+    padding: 16px;
+  }
+  #node-info .sub {
+    margin-top: 4px;
+  }
+  .branch-meta {
+    margin-top: 12px;
+  }
+  .branch-meta > div {
+    padding: 7px 0;
+  }
+  #tree .heading {
+    padding: 14px;
+  }
+  header:has(#lock:not([hidden])) a {
+    display: none;
+  }
+  #lock {
+    padding: 7px;
+  }
+  .tools {
+    flex-wrap: wrap;
+  }
+}

@@ -1,5 +1,5 @@
 x-app: &app
-  image: aegis-replay:0.4-local
+  image: aegis-replay:0.5-local
   environment:
     AEGIS_DB: postgresql://aegis:${AEGIS_DB_PASSWORD:?Set AEGIS_DB_PASSWORD to a random hex string}@db:5432/aegis
   depends_on:
