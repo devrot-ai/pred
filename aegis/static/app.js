@@ -125,7 +125,7 @@ function summaryCard(info, label) {
        `<div><span class="cap">${k}</span><strong>${v}</strong></div>`,
    )
    .join("")}
- </div>${info.error ? `<div class="error">${esc(info.error)}</div>` : ""}</section>`;
+ </div>${info.pricing_enabled ? `<div class="estimate"><span>Estimated model cost</span><strong>${info.estimated_usd === null ? "Unavailable" : "$" + esc(info.estimated_usd)}</strong></div>` : ""}${info.error ? `<div class="error">${esc(info.error)}</div>` : ""}</section>`;
 }
 function drawHistory() {
   $("#count").textContent = runs.length;
@@ -169,7 +169,7 @@ function drawCustom() {
      : "Select a recorded step."
  }</div></section></div>
  <details><summary>Run configuration</summary><pre>${json(config)}</pre></details>
- <details><summary>Replay from Python</summary><p>Use your original recorder and workflow function. Set checkpoint to the number of successful steps to reuse. Steps after it execute again, including model calls.</p><pre>previous = store.read("${id}")
+ <details><summary>Replay from Python</summary><p>Use your original recorder and workflow function. For an async workflow, replace <code>store.run</code> with <code>await store.arun</code>. Set checkpoint to the number of successful steps to reuse. Steps after it execute again, including model calls.</p><pre>previous = store.read("${id}")
 store.run(previous["workflow"], agent, previous["config"],
           parent=previous["id"], checkpoint=${Math.max(0, Math.min(selected, steps.findIndex((e) => e.status !== "ok") < 0 ? steps.length : steps.findIndex((e) => e.status !== "ok")))})</pre></details>`;
 }

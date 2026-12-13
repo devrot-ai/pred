@@ -1,0 +1,4 @@
+{
+  "example-small": {"input": 0.25, "output": 1},
+  "example-large": {"input": 2, "output": 8}
+}

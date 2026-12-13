@@ -804,3 +804,20 @@ aside {
 .changed-only:not(:has(.diffrow:not(.unchanged))) #identical {
   display: block;
 }
+.estimate {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  margin-top: 15px;
+  color: var(--dim);
+  font-size: 12px;
+}
+.estimate strong {
+  font: 14px var(--mono);
+  color: var(--mint);
+  overflow-wrap: anywhere;
+}

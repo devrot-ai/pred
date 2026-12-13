@@ -4,7 +4,7 @@ A refund settles. The network drops the response. Is it safe to try again?
 
 Aegis records each step, forks a run at a checkpoint and looks up ambiguous writes before continuing. The included sandbox lets you break the workflow and inspect the recovery without an API key or real payments.
 
-**Version 0.2** adds live SDK traces, side-by-side run comparison and streaming model responses. [Try the offline comparison](#watch-your-own-workflow-and-compare-forks).
+**Version 0.3** adds [async recovery](#recover-a-cancelled-async-action), [LangGraph node tracing](#trace-a-langgraph-branch) and [model cost estimates](#estimate-model-costs).
 
 ![Aegis dashboard showing a failed database check after a settled refund](docs/dashboard.png)
 
@@ -51,6 +51,52 @@ The first run routes a duplicate-charge ticket to general support. The fork reus
 - **Changed outcomes only** shows added and removed steps, changed statuses, exceptions and outputs. Turn it off to inspect input, origin, key and position differences too. Raw comparisons are available at `/api/runs/{current_id}/compare/{baseline_id}`.
 - Step time sums recorded step durations, excluding time between steps. Model calls count successfully executed model steps. Tokens count reported total usage on those calls. Cached responses contribute zero. A dash indicates missing usage. These metrics are not a billing ledger.
 - Custom traces offer JSON download and a Python replay snippet. Only the sandbox supports browser-triggered execution and pytest export. The server never imports user workflows from recorded data.
+
+## Recover a cancelled async action
+
+With the dashboard open, run `python examples/async_recovery.py` in a second terminal from the repository root. The [example](examples/async_recovery.py) settles a synthetic payment, cancels the task before the response arrives, then recovers from a read-only receipt lookup. Choose **Compare** to see the interrupted action and its reconciled result. The example provider lives in memory for this demonstration.
+
+```python
+import asyncio
+from aegis import Recorder
+
+async def classify(data):
+    return {"team": "billing" if "charged" in data["text"] else "support"}
+
+async def agent(trace, config):
+    await trace.step("Classify ticket", config, classify)
+
+async def main():
+    store = Recorder()
+    first = await store.arun("Routing", agent, {"text": "I was charged twice"})
+    replay = await store.arun("Routing", agent, first["config"],
+                              parent=first["id"], checkpoint=1)
+    assert replay["steps"][0]["origin"] == "cached"
+
+asyncio.run(main())
+```
+
+- Use `await store.arun(...)` for async workflows and `store.run(...)` for sync workflows. Both share the SQLite format, checkpoint validation and action keys. Each async step awaits async handlers directly and runs sync handlers in worker threads. The same applies to reconciliation callbacks.
+- Await steps in order on each trace. Run independent workflows concurrently with `asyncio.gather`. Overlapping steps on one async trace are rejected.
+- When a task is cancelled during a step, the SDK records the interruption and re-raises `asyncio.CancelledError`. Cancellation cannot reverse an external write. Preserve the same key and provide a read-only `reconcile` callback. If no receipt can be verified, the action remains blocked.
+- Threads cannot be forcibly stopped. Cancellation waits for a running sync callback or `await trace.chat(...)` stream to finish before closing the trace. Set timeouts on blocking integrations.
+
+## Trace a LangGraph branch
+
+```bash
+python -m pip install -e ".[dev,graph]"
+python examples/graph_triage.py
+```
+
+The [routing graph](examples/graph_triage.py) classifies a ticket once and forks into a priority queue. It runs offline. Wrap a node with `traced_node(trace, "Classify ticket", classify)` from `aegis.graph` when constructing the graph inside the workflow. For actions, pass `kind="action"`, a stable `key(state)` function and a receipt lookup as `reconcile`. Action handlers receive both state and key.
+
+The adapter records sequential nodes with JSON-compatible state and outputs. Routing functions execute again. Include all node inputs that affect cached results in the state. Parallel graph branches, message objects and LangGraph's native checkpoint store are outside this adapter's scope.
+
+## Estimate model costs
+
+Start the dashboard with `aegis serve --rates examples/rates.json`. The [sample rates](examples/rates.json) are fictional. Replace the model IDs and prices with your provider's USD per million input and output tokens. Reload the server after changes. Estimates use the current rate file even on historical traces.
+
+A model step needs `inputs.model`, `output.usage.prompt_tokens` and `output.usage.completion_tokens`. The estimate sums input and output token charges over executed calls. Aegis cache hits add zero. Missing rates, failed calls or incomplete usage show **Unavailable**. Provider discounts, cached-input pricing and extra fees are excluded. With no rate file, the estimate is hidden.
 
 ## Record a model call
 
@@ -115,11 +161,18 @@ aegis demo --fault receipt
 python examples/benchmark.py --trials 100
 ```
 
-The benchmark alternates database outages and lost receipts. It counts calls to the payment handler, checks receipts and order state, and reports elapsed resume time including local SQLite operations. A development run on Linux with Python 3.12 completed 100 recoveries with 100 payment calls. On one v0.2 run, median resume latency was 56.14 ms and p95 was 203.44 ms. In-flight reporting writes extra events to SQLite. These are sequential synthetic scenarios. Timing depends on storage and excludes external network latency.
+The benchmark alternates database outages and lost receipts. It counts calls to the payment handler, checks receipts and order state, and reports elapsed resume time including local SQLite operations. Two local development runs on Linux with Python 3.12 used the same benchmark on a fresh database each time.
+
+| Revision | Recoveries | Payment calls | Median resume | p95 resume |
+| --- | ---: | ---: | ---: | ---: |
+| v0.2 (7815ed2) | 100 | 100 | 81.69 ms | 151.53 ms |
+| v0.3 | 100 | 100 | 30.21 ms | 68.90 ms |
+
+v0.3 keeps one connection open during each run and skips transient running events for cached steps. Intent and receipt writes still commit independently. These are sequential synthetic scenarios. Timing depends on storage and excludes external network latency.
 
 ## Scope and limits
 
 - Local, single-user prototype with SQLite and FastAPI. There is no authentication, encryption or automatic redaction. Keep it on loopback and use synthetic data. Inputs, outputs and exception text are stored in plaintext.
 - The sandbox provider has a separate table and commit in the same SQLite file. Its unique keys and the recorder's intent table give two layers of protection. Real providers need their own idempotency and reconciliation guarantees. Aegis cannot ensure exactly-once execution across arbitrary systems.
 - Exceptions are recorded. A hard process kill may leave a run marked running. Re-executing with the same business keys can reuse saved receipts, but an unresolved intent requires provider verification. Never clear intents just to force a retry.
-- The SDK targets sequential synchronous code. It does not snapshot the Python process or automatically detect unmarked writes. Use a distinct workflow name for each agent. The built-in sandbox uses `Refund agent`.
+- The SDK targets sequential sync and async workflows. It does not snapshot the Python process or automatically detect unmarked writes. Use a distinct workflow name for each agent. The built-in sandbox uses `Refund agent`.

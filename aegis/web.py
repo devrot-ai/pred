@@ -20,7 +20,7 @@ class Fork(BaseModel):
     window: int = Field(ge=1, le=365)
 
 
-def create_app(path="aegis.sqlite3"):
+def create_app(path="aegis.sqlite3", *, rates=None):
     demo = Sandbox(path)
     app = FastAPI(title="Aegis Replay")
 
@@ -45,7 +45,7 @@ def create_app(path="aegis.sqlite3"):
     @app.get("/api/runs/{rid}/compare/{baseline}")
     def diff(rid: str, baseline: str):
         try:
-            return compare(check(baseline), check(rid))
+            return compare(check(baseline), check(rid), rates)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -58,7 +58,7 @@ def create_app(path="aegis.sqlite3"):
         run = check(rid)
         if is_sandbox(run):
             run = demo.inspect(rid)
-        return {**run, "summary": summary(run)}
+        return {**run, "summary": summary(run, rates)}
 
     @app.post("/api/runs/{rid}/fork", status_code=201)
     def fork(rid: str, body: Fork):

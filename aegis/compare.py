@@ -3,9 +3,10 @@
 from collections import Counter
 
 from .engine import encode
+from .pricing import estimate
 
 
-def summary(run):
+def summary(run, rates=None):
     events = run["steps"]
     calls = [
         e for e in events if e["kind"] == "model" and e.get("origin") == "executed"
@@ -23,6 +24,8 @@ def summary(run):
         "error": run["error"],
         "step_ms": round(sum(e["ms"] for e in events), 3),
         "models": len(calls),
+        "estimated_usd": estimate(events, rates),
+        "pricing_enabled": bool(rates),
         "cached": sum(e.get("origin") == "cached" for e in events),
         "tokens": sum(tokens) if len(tokens) == len(calls) else None,
     }
@@ -36,7 +39,7 @@ def _index(events):
         yield (*key, counts[key]), (i, step)
 
 
-def compare(base, current):
+def compare(base, current, rates=None):
     if base["workflow"] != current["workflow"]:
         raise ValueError("Select two runs from the same workflow")
     a, b = [dict(_index(r["steps"])) for r in (base, current)]
@@ -64,4 +67,8 @@ def compare(base, current):
                 "right": right,
             }
         )
-    return {"base": summary(base), "current": summary(current), "rows": rows}
+    return {
+        "base": summary(base, rates),
+        "current": summary(current, rates),
+        "rows": rows,
+    }
