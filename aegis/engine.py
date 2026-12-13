@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from time import perf_counter_ns
 from uuid import uuid4
 
+from .chat import DEFAULT_URL, stream_text, validate_endpoint
+
 
 def encode(value):
     return json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
@@ -54,6 +56,7 @@ class Recorder:
 
     def read(self, run_id):
         with self.db() as db:
+            db.execute("BEGIN")
             row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(run_id)
@@ -68,6 +71,8 @@ class Recorder:
 
     def run(self, name, workflow, config, *, parent=None, checkpoint=0):
         """Re-enter workflow from the top, substituting recorded outputs before checkpoint."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Provide a workflow name")
         source = self.read(parent) if parent else None
         if source and (source["workflow"] != name or source["status"] == "running"):
             raise ValueError("Choose a finished run of the same workflow")
@@ -150,8 +155,43 @@ class Trace:
         self.prefix = prefix
         self.position = 0
 
+    def _save(self, index, event):
+        with self.recorder.db() as db:
+            db.execute(
+                """INSERT INTO events VALUES(?,?,?)
+                   ON CONFLICT(run,position) DO UPDATE SET payload=excluded.payload""",
+                (self.run_id, index, encode(event)),
+            )
+
+    def chat(self, name, *, model, messages, api_key=None, endpoint=DEFAULT_URL):
+        """Stream a text completion into a model step. Credentials stay outside the trace."""
+        validate_endpoint(endpoint)
+        inputs = {"model": model, "messages": messages, "endpoint": endpoint}
+        index = self.position
+
+        def invoke(data):
+            def publish(text):
+                self._save(
+                    index,
+                    {
+                        "name": name,
+                        "kind": "model",
+                        "key": None,
+                        "inputs": data,
+                        "status": "running",
+                        "partial": text,
+                        "ms": 0,
+                    },
+                )
+
+            return stream_text(data, api_key, publish)
+
+        return self.step(name, inputs, invoke, kind="model")
+
     def step(self, name, inputs, invoke, *, kind="tool", key=None, reconcile=None):
         """invoke receives inputs. For an effect it also receives a stable action key."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Provide a step name")
         if kind not in {"tool", "model", "action"} or (kind == "action") != bool(key):
             raise ValueError("Use kind='action' with a nonempty key for writes")
         index = self.position
@@ -159,6 +199,7 @@ class Trace:
         request = {"name": name, "inputs": inputs, "kind": kind, "key": key}
         snapshot = encode(request)
         event = json.loads(snapshot)
+        self._save(index, {**event, "status": "running", "ms": 0})
         start = perf_counter_ns()
         try:
             if index < len(self.prefix):
@@ -182,8 +223,4 @@ class Trace:
             raise
         finally:
             event["ms"] = round((perf_counter_ns() - start) / 1_000_000, 3)
-            with self.recorder.db() as db:
-                db.execute(
-                    "INSERT INTO events VALUES(?,?,?)",
-                    (self.run_id, index, encode(event)),
-                )
+            self._save(index, event)

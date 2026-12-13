@@ -9,6 +9,20 @@ NAME = "Refund agent"
 FAULTS = ("database", "receipt", "none")
 
 
+def is_sandbox(run):
+    # Also recognize refund traces written by the first release.
+    config = run["config"]
+    return (
+        run["workflow"] == NAME
+        and isinstance(config, dict)
+        and set(config) == {"order", "fault", "window"}
+        and isinstance(config["order"], str)
+        and config["order"].startswith("ORD-")
+        and config["fault"] in FAULTS
+        and type(config["window"]) is int
+    )
+
+
 class Sandbox:
     def __init__(self, path):
         self.store = Recorder(path)
@@ -102,7 +116,7 @@ class Sandbox:
 
     def get(self, rid):
         run = self.store.read(rid)
-        if run["workflow"] != NAME:
+        if not is_sandbox(run):
             raise KeyError(rid)
         return run
 

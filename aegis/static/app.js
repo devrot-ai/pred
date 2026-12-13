@@ -70,9 +70,12 @@ async function busy(fn) {
     $("#alert").hidden = false;
   } finally {
     loading = false;
+    flush();
   }
 }
 async function load(id) {
+  comparing = false;
+  pinned = false;
   runs = await api();
   if (!runs.length) {
     $("#main").innerHTML =
@@ -89,24 +92,142 @@ async function load(id) {
   if (selected < 0) selected = 0;
   draw();
 }
+let follow = true,
+  comparing = false,
+  pinned = false;
+const json = (data) => esc(JSON.stringify(data, null, 2));
+const mark = (state) =>
+  `<span class="tag ${state}"><i></i>${statuses[state]}</span>`;
+const number = (i) => String(i + 1).padStart(2, "0");
+function candidates() {
+  return runs.filter(
+    (r) =>
+      r.workflow === run.workflow && r.id !== run.id && r.status !== "running",
+  );
+}
+function compareButton() {
+  return run.status !== "running" && candidates().length
+    ? '<button id="compare">⇄ Compare</button>'
+    : "";
+}
+function summaryCard(info, label) {
+  return `<section class="card summary">
+ <div class="row"><div class="cluster"><span class="cap">${label}</span><button class="link code" data-id="${info.id}">#${short(info.id)}</button></div>${mark(info.status)}</div>
+ <div class="stats">
+ ${[
+   ["Step time", info.step_ms.toFixed(2) + " ms"],
+   ["Model calls", info.models],
+   ["Cached", info.cached],
+   ["Tokens", info.tokens ?? "—"],
+ ]
+   .map(
+     ([k, v]) =>
+       `<div><span class="cap">${k}</span><strong>${v}</strong></div>`,
+   )
+   .join("")}
+ </div>${info.error ? `<div class="error">${esc(info.error)}</div>` : ""}</section>`;
+}
+function drawHistory() {
+  $("#count").textContent = runs.length;
+  $("#history").innerHTML = runs
+    .map(
+      (r) =>
+        `<button class="run ${r.id === run.id ? "active" : ""}" data-id="${r.id}"><span class="row"><i class="${r.status}"></i><span class="clip">${esc(r.workflow)}</span><time>${new Date(r.started).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}</time></span><small>#${short(r.id)} · ${statuses[r.status]}</small></button>`,
+    )
+    .join("");
+  $("#follow").checked = follow;
+}
+function drawCustom() {
+  const { steps, status, parent, id, config, workflow } = run;
+  const s = steps[selected];
+  $("#main").innerHTML =
+    `<div class="row top"><div><div class="cluster"><h1>${esc(workflow)}</h1>${mark(status)}</div>
+ <div class="sub">Python SDK · #${short(id)} ${parent ? `· from <button class="link" data-id="${parent}">#${short(parent)}</button>` : ""}</div></div>
+ <div class="tools">${compareButton()}<a href="/api/runs/${id}" download="trace-${short(id)}.json">${icon(6)} Trace JSON</a></div></div>
+ ${summaryCard(run.summary, "Execution")}
+ <div class="panes"><section class="card">
+ <div class="row heading"><h2>Trace timeline</h2><span class="cap">${steps.length} steps</span></div>
+ <div class="steps">${
+   steps
+     .map(
+       (
+         e,
+         i,
+       ) => `<button class="step ${selected === i ? "selected" : ""}" data-step="${i}">
+ <span class="num">${number(i)}</span><i class="${e.status}"></i><span class="stepname">${esc(e.name)}</span>
+ <span class="source ${e.origin || ""}">${origins[e.origin] || statuses[e.status]}</span>
+ <span class="ms">${e.status === "running" ? "…" : e.ms.toFixed(2) + " ms"}</span></button>`,
+     )
+     .join("") || "<p>No steps recorded yet.</p>"
+ }</div></section>
+ <section class="card"><div class="row heading"><h2>Step inspector</h2><span class="cap">${s ? "Step " + number(selected) : ""}</span></div>
+ <div class="inside">${
+   s
+     ? `<div class="row"><strong>${esc(s.name)}</strong>${mark(s.status)}</div><div class="eyebrow">Input · ${s.kind}</div><pre>${json(s.inputs)}</pre>
+ ${s.key ? `<div class="eyebrow">Action key</div><pre>${esc(s.key)}</pre>` : ""}
+ ${s.error ? `<div class="error">${esc(s.error)}</div>` : `<div class="eyebrow">${s.status === "running" ? "Live output" : "Output"}</div><pre>${s.status === "running" ? esc(s.partial || "Waiting for response…") : json(s.output)}</pre>`}`
+     : "Select a recorded step."
+ }</div></section></div>
+ <details><summary>Run configuration</summary><pre>${json(config)}</pre></details>
+ <details><summary>Replay from Python</summary><p>Use your original recorder and workflow function. Set checkpoint to the number of successful steps to reuse. Steps after it execute again, including model calls.</p><pre>previous = store.read("${id}")
+store.run(previous["workflow"], agent, previous["config"],
+          parent=previous["id"], checkpoint=${Math.max(0, Math.min(selected, steps.findIndex((e) => e.status !== "ok") < 0 ? steps.length : steps.findIndex((e) => e.status !== "ok")))})</pre></details>`;
+}
+function diffCell(step, changes) {
+  if (!step) return '<div class="missing">No matching step</div>';
+  return `<div class="cell">
+ <div class="row"><span class="${step.status}">${origins[step.origin] || statuses[step.status]}</span><span class="num">${step.ms.toFixed(2)} ms</span></div>
+ <details ${changes.includes("inputs") ? "open" : ""}><summary>Inputs</summary><pre>${json(step.inputs)}</pre></details>
+ ${step.key ? `<p>Action key · ${esc(step.key)}</p>` : ""}
+ <div class="eyebrow">${step.error ? "Exception" : "Output"}</div><pre class="${step.error ? "error" : ""}">${step.error ? esc(step.error) : json(step.output)}</pre></div>`;
+}
+async function showComparison(baseline) {
+  const choices = candidates();
+  const base =
+    baseline || choices.find((r) => r.id === run.parent)?.id || choices[0].id;
+  const result = await api("/" + run.id + "/compare/" + base);
+  comparing = true;
+  follow = false;
+  drawHistory();
+  const outcomeChanged = (row) =>
+    row.changes.some((c) =>
+      ["status", "output", "error", "added", "removed"].includes(c),
+    );
+  const changed = result.rows.filter(outcomeChanged).length;
+  $("#main").innerHTML =
+    `<div class="row top"><div><h1>Compare runs</h1><div class="sub">${esc(run.workflow)} · ${changed} of ${result.rows.length} step outcomes changed</div></div>
+ <div class="tools"><select id="baseline" aria-label="Select baseline">${choices.map((r) => `<option value="${r.id}" ${r.id === base ? "selected" : ""}>Baseline #${short(r.id)} · ${statuses[r.status]}</option>`).join("")}</select>
+ <button id="close-diff">Back to trace</button></div></div>
+ <div class="diffgrid">${summaryCard(result.base, "Baseline")}${summaryCard(result.current, "Current")}</div>
+ <div class="row diffhead"><h2>Step differences</h2><label class="switch"><input id="only" type="checkbox"> Changed outcomes only</label></div>
+ <div id="diffrows"><p id="identical">No step outcomes changed.</p>${result.rows.map((row, i) => `<section class="card diffrow ${outcomeChanged(row) ? "" : "unchanged"}"><div class="row heading"><h2><span class="num">${number(i)} </span> ${esc(row.name)}</h2><div class="chips">${row.changes.map((c) => `<span>${esc(c)}</span>`).join("") || "Unchanged"}</div></div><div class="diffgrid">${diffCell(row.left, row.changes)}${diffCell(row.right, row.changes)}</div></section>`).join("")}</div>
+ <p>Aligned by step name, kind and occurrence. Step time sums recorded durations. Token counts exclude cached responses. A dash means usage was unavailable.</p>`;
+  $("#baseline").onchange = (e) => busy(() => showComparison(e.target.value));
+  $("#close-diff").onclick = () => {
+    comparing = false;
+    draw();
+  };
+  $("#only").onchange = (e) =>
+    $("#diffrows").classList.toggle("changed-only", e.target.checked);
+}
 function draw() {
+  drawHistory();
+  if (run.ledger && run.status !== "running") drawSandbox();
+  else drawCustom();
+  if ($("#compare")) $("#compare").onclick = () => busy(() => showComparison());
+}
+
+function drawSandbox() {
   const { steps, ledger, config, status, id, parent } = run;
   const step = steps[selected];
   const checkpoint = steps.findIndex((s) => s.status !== "ok");
   const before = checkpoint < 0 ? steps.length : checkpoint;
   const denied = steps[2]?.output?.approved === false;
-  $("#count").textContent = runs.length;
-  $("#history").innerHTML = runs
-    .map(
-      (r) =>
-        `<button class="run ${r.id === id ? "active" : ""}" data-id="${r.id}"><span class="row"><i class="${r.status}"></i>${r.parent ? "Fork" : "Run"} #${short(r.id)}<time>${new Date(r.started).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}</time></span><small>${statuses[r.status]} ${r.parent ? " · ↳ " + short(r.parent) : ""}</small></button>`,
-    )
-    .join("");
   $("#main").innerHTML = `
  <div class="row top"><div><div class="cluster"><h1>Refund agent</h1><span class="tag ${status}"><i></i>${statuses[status]}</span></div>
  <div class="sub">#${short(id)} · ${esc(config.order)} ${parent ? `· from <button class="link" data-id="${parent}">#${short(parent)}</button>` : ""}</div></div>
  <div class="tools">
- <a href="/api/runs/${id}/test" download>${icon(6)} Export test</a>
+ ${compareButton()}<a href="/api/runs/${id}/test" download>${icon(6)} Export test</a>
  <button id="fork">${icon(7)} Fork run</button>
  <button class="primary" id="resume">${icon(8)} ${status === "ok" ? "Replay run" : "Resume run"}</button>
  </div></div>
@@ -191,10 +312,82 @@ function dialog(before) {
 $("#new").onclick = () => dialog();
 document.addEventListener("click", (e) => {
   const b = e.target.closest("button");
-  if (b?.dataset.id) busy(() => load(b.dataset.id));
+  if (b?.dataset.id) {
+    follow = false;
+    busy(() => load(b.dataset.id));
+  }
   if (b?.dataset.step) {
+    pinned = true;
     selected = Number(b.dataset.step);
     draw();
   }
 });
+let pending = false;
+let refreshing = false;
+async function refresh() {
+  if (refreshing) {
+    pending = true;
+    return;
+  }
+  refreshing = true;
+  try {
+    await updateTrace();
+  } finally {
+    refreshing = false;
+    flush();
+  }
+}
+async function updateTrace() {
+  if (loading || $("#modal").open) {
+    pending = true;
+    return;
+  }
+  pending = false;
+  try {
+    const history = await api();
+    if (loading || $("#modal").open) {
+      pending = true;
+      return;
+    }
+    if (!history.length) return;
+    if (!run || (follow && history[0].id !== run.id)) {
+      await busy(() => load(history[0].id));
+      return;
+    }
+    runs = history;
+    drawHistory();
+    if (comparing || (run.status !== "running" && !run.ledger)) return;
+    const previous = run;
+    const fresh = await api("/" + run.id);
+    if (run !== previous || loading || comparing || $("#modal").open) {
+      pending = true;
+      return;
+    }
+    if (JSON.stringify(fresh) === JSON.stringify(run)) return;
+    run = fresh;
+    if (!pinned) selected = Math.max(0, run.steps.length - 1);
+    draw();
+  } catch {
+    $("#stream").textContent = "Refresh failed";
+  }
+}
+function flush() {
+  if (pending && !refreshing && !loading && !$("#modal").open) refresh();
+}
+$("#modal").addEventListener("close", flush);
+$("#follow").onchange = (e) => {
+  follow = e.target.checked;
+  if (follow) {
+    comparing = false;
+    busy(() => load());
+  }
+};
+const stream = new EventSource("/api/live");
+stream.onmessage = () => {
+  $("#stream").textContent = "Live";
+  refresh();
+};
+stream.onerror = () => {
+  $("#stream").textContent = "Reconnecting";
+};
 busy(() => load());

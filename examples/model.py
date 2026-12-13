@@ -1,37 +1,26 @@
-"""Optional real Chat Completions request, followed by a zero-request replay."""
+"""Stream a Chat Completions response, replay it and optionally compare a second model."""
 
-import json
 import os
-from urllib.request import Request, urlopen
 
 from aegis import Recorder
-
-
-def complete(inputs):
-    request = Request(
-        os.environ.get("AEGIS_CHAT_URL", "https://api.openai.com/v1/chat/completions"),
-        data=json.dumps(inputs).encode(),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + os.environ["AEGIS_CHAT_KEY"],
-        },
-    )
-    with urlopen(request, timeout=45) as response:
-        payload = json.load(response)
-    return {
-        "message": payload["choices"][0]["message"]["content"],
-        "usage": payload.get("usage"),
-    }
+from aegis.chat import DEFAULT_URL
 
 
 def agent(trace, config):
-    trace.step("Summarize ticket", config, complete, kind="model")
+    trace.chat(
+        "Summarize ticket",
+        model=config["model"],
+        messages=config["messages"],
+        api_key=os.environ.get("AEGIS_CHAT_KEY"),
+        endpoint=config["endpoint"],
+    )
 
 
 if __name__ == "__main__":
-    store = Recorder("model.sqlite3")
+    store = Recorder(os.environ.get("AEGIS_DB", "aegis.sqlite3"))
     config = {
         "model": os.environ["AEGIS_CHAT_MODEL"],
+        "endpoint": os.environ.get("AEGIS_CHAT_URL", DEFAULT_URL),
         "messages": [
             {
                 "role": "user",
@@ -39,8 +28,17 @@ if __name__ == "__main__":
             }
         ],
     }
-    original = store.run("summary", agent, config)
+    original = store.run("Ticket summary", agent, config)
     if original["status"] != "ok":
         raise SystemExit(original["error"])
-    replay = store.run("summary", agent, config, parent=original["id"], checkpoint=1)
-    print(json.dumps(replay, indent=2))
+    cached = store.run(
+        "Ticket summary", agent, config, parent=original["id"], checkpoint=1
+    )
+    print("Original", original["id"], "cached replay", cached["id"])
+    if second := os.environ.get("AEGIS_COMPARE_MODEL"):
+        fork = store.run(
+            "Ticket summary", agent, {**config, "model": second}, parent=original["id"]
+        )
+        if fork["status"] != "ok":
+            raise SystemExit(fork["error"])
+        print("Model comparison", fork["id"])

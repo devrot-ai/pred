@@ -2,10 +2,13 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .demo import NAME, Sandbox
+from .compare import compare, summary
+from .demo import Sandbox, is_sandbox
+from .live import changes
 
 
 class Scenario(BaseModel):
@@ -21,15 +24,30 @@ def create_app(path="aegis.sqlite3"):
     demo = Sandbox(path)
     app = FastAPI(title="Aegis Replay")
 
-    def check(rid):
+    def check(rid, *, sandbox=False):
         try:
-            return demo.get(rid)
+            return demo.get(rid) if sandbox else demo.store.read(rid)
         except KeyError:
             raise HTTPException(404, "Unknown run") from None
 
     @app.get("/api/runs")
     def history():
-        return demo.store.history(NAME)
+        return demo.store.history()
+
+    @app.get("/api/live")
+    async def live():
+        return StreamingResponse(
+            changes(path),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/runs/{rid}/compare/{baseline}")
+    def diff(rid: str, baseline: str):
+        try:
+            return compare(check(baseline), check(rid))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/runs", status_code=201)
     def start(scenario: Scenario):
@@ -37,12 +55,14 @@ def create_app(path="aegis.sqlite3"):
 
     @app.get("/api/runs/{rid}")
     def inspect(rid: str):
-        check(rid)
-        return demo.inspect(rid)
+        run = check(rid)
+        if is_sandbox(run):
+            run = demo.inspect(rid)
+        return {**run, "summary": summary(run)}
 
     @app.post("/api/runs/{rid}/fork", status_code=201)
     def fork(rid: str, body: Fork):
-        check(rid)
+        check(rid, sandbox=True)
         try:
             return demo.replay(rid, body.checkpoint, body.window)
         except ValueError as exc:
@@ -50,9 +70,7 @@ def create_app(path="aegis.sqlite3"):
 
     @app.get("/api/runs/{rid}/test")
     def test(rid: str):
-        from fastapi.responses import PlainTextResponse
-
-        run = check(rid)
+        run = check(rid, sandbox=True)
         if run["status"] == "running":
             raise HTTPException(409, "Select a completed scenario")
         return PlainTextResponse(
